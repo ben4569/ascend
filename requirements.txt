@@ -9,3 +9,4 @@ resend
 
 Flask-WTF>=1.2,<2
 Flask-Limiter>=3.8,<5
+argon2-cffi>=23.1,<26

@@ -2,14 +2,15 @@ from pathlib import Path
 
 from flask import Flask, render_template, send_from_directory, jsonify
 from flask_wtf.csrf import CSRFProtect, CSRFError
+from werkzeug.middleware.proxy_fix import ProxyFix
+
 from config import Config
 from extensions import limiter
 from database.db import init_db
 from utils.logging_config import configure_logging
-from routes.auth import auth_bp , oauth
+from routes.auth import auth_bp, oauth
 
 FRONTEND_DIST = Path(__file__).resolve().parent / "frontend" / "dist"
-
 
 csrf = CSRFProtect()
 
@@ -21,18 +22,72 @@ def create_app():
         static_url_path="/assets",
         template_folder=str(FRONTEND_DIST),
     )
+
     app.config.from_object(Config)
+
+    # Trust forwarded IP and HTTPS headers only from the
+    # explicitly configured number of trusted proxies.
+    proxy_hops = app.config["TRUSTED_PROXY_HOPS"]
+
+    if proxy_hops > 0:
+        app.wsgi_app = ProxyFix(
+            app.wsgi_app,
+            x_for=proxy_hops,
+            x_proto=proxy_hops,
+            x_host=0,
+            x_port=0,
+            x_prefix=0,
+        )
+
     csrf.init_app(app)
     limiter.init_app(app)
     oauth.init_app(app)
+
     app.register_blueprint(auth_bp, url_prefix="/auth")
+
     configure_logging(app)
+
+    @app.after_request
+    def add_security_headers(response):
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["Permissions-Policy"] = (
+            "camera=(), microphone=(), geolocation=()"
+        )
+        response.headers["X-Permitted-Cross-Domain-Policies"] = "none"
+        response.headers["X-XSS-Protection"] = "0"
+
+        response.headers["Cross-Origin-Opener-Policy"] = "same-origin"
+
+        if app.config["IS_PRODUCTION"]:
+            response.headers["Strict-Transport-Security"] = (
+                "max-age=31536000"
+            )
+
+            # Report-only initially. We will inspect frontend
+            # compatibility before enforcing this policy.
+            response.headers["Content-Security-Policy-Report-Only"] = (
+                "default-src 'self'; "
+                "base-uri 'self'; "
+                "object-src 'none'; "
+                "frame-ancestors 'none'; "
+                "form-action 'self'; "
+                "script-src 'self'; "
+                "style-src 'self' 'unsafe-inline'; "
+                "img-src 'self' data: blob: https:; "
+                "font-src 'self' data: https:; "
+                "connect-src 'self' https: wss:;"
+            )
+
+        return response
 
     @app.get("/")
     @app.get("/signup")
     @app.get("/verify-email")
     def index():
         return render_template("index.html")
+
     @app.get("/health")
     def health():
         return {
@@ -52,14 +107,12 @@ def create_app():
     def icons_svg():
         return send_from_directory(FRONTEND_DIST, "icons.svg")
 
-
     @app.errorhandler(CSRFError)
     def handle_csrf_error(error):
         return jsonify({
             "error": "csrf_failed",
             "message": "Your security token is missing or invalid."
         }), 400
-
 
     @app.errorhandler(429)
     def handle_rate_limit(error):

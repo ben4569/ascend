@@ -1,4 +1,5 @@
 import hashlib
+import hmac
 import os
 import re
 from datetime import datetime, timedelta, timezone
@@ -14,12 +15,45 @@ from flask import (
 
 from authlib.integrations.flask_client import OAuth
 from flask_wtf.csrf import generate_csrf
+from flask_limiter.util import get_remote_address
 
 from database.db import db_cursor
 from extensions import limiter
 from services.email import APP_BASE_URL, send_verification_email
-from utils.passwords import hash_password, verify_password
+from utils.passwords import (
+    DUMMY_PASSWORD_HASH,
+    hash_password,
+    verify_password,
+    password_needs_rehash,
+)
 from utils.tokens import generate_verification_token
+
+
+def login_account_rate_limit_key():
+    """Return a pseudonymous rate-limit key for the submitted email."""
+    data = request.get_json(silent=True)
+
+    if not isinstance(data, dict):
+        return f"invalid-login:{get_remote_address()}"
+
+    email = data.get("email")
+
+    if not isinstance(email, str) or not email.strip():
+        return f"invalid-login:{get_remote_address()}"
+
+    normalized_email = email.strip().lower()
+    secret = current_app.secret_key
+
+    if isinstance(secret, str):
+        secret = secret.encode("utf-8")
+
+    digest = hmac.new(
+        secret,
+        normalized_email.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+
+    return f"login-account:{digest}"
 
 
 auth_bp = Blueprint("auth", __name__)
@@ -55,23 +89,22 @@ EMAIL_PATTERN = re.compile(
 
 
 def validate_password(password: str) -> str | None:
-    if len(password) < 8:
-        return "Password must be at least 8 characters"
+    if not isinstance(password, str):
+        return "Password must be text"
 
-    if re.search(r"\s", password):
-        return "Spaces aren't allowed"
+    if len(password) < 15:
+        return "Password must be at least 15 characters"
 
-    if not re.search(r"[A-Z]", password):
-        return "Add an uppercase letter"
+    if len(password) > 128:
+        return "Password cannot exceed 128 characters"
 
-    if not re.search(r"\d", password):
-        return "Add a number"
+    try:
+        password_bytes = password.encode("utf-8")
+    except UnicodeEncodeError:
+        return "Password contains unsupported characters"
 
-    if not re.search(
-        r"""[!@#$%^&*(),.?":{}|<>\_\-\\[\]/;'`~+=]""",
-        password,
-    ):
-        return "Add a special character"
+    if len(password_bytes) > 1024:
+        return "Password is too long"
 
     return None
 
@@ -131,20 +164,12 @@ def signup():
             existing_user = cursor.fetchone()
 
             if existing_user:
-
-                # Account exists but hasn't verified email
-                if not existing_user["email_verified"]:
-                    return jsonify({
-                        "error": (
-                            "An account already exists with this email "
-                            "and is waiting for verification."
-                        )
-                    }), 409
-
-                # Fully verified account already exists
                 return jsonify({
-                    "error": "An account with this email already exists"
-                }), 409
+                    "message": (
+                        "If an account can be created with this email, "
+                        "you will receive further instructions."
+                    )
+                }), 202
 
             # Create unverified account
             cursor.execute(
@@ -194,10 +219,16 @@ def signup():
             )
 
         # Send email after successful database transaction
-        send_verification_email(
-            email=email,
-            token=token,
-        )
+        try:
+            send_verification_email(
+                email=email,
+                token=token,
+            )
+        except Exception:
+            current_app.logger.exception(
+                "Signup verification email delivery failed."
+            )
+            # Account and token remain available for a resend attempt.
 
         # Keep a temporary reference to this account in the
         # browser that initiated signup. This is NOT authentication.
@@ -207,15 +238,10 @@ def signup():
 
         return jsonify({
             "message": (
-                "Account created. "
-                "Check your email to verify your account."
-            ),
-            "user": {
-                "id": user["id"],
-                "email": email,
-                "email_verified": False,
-            },
-        }), 201
+                "If an account can be created with this email, "
+                "you will receive further instructions."
+            )
+        }), 202
 
     except Exception:
         raise
@@ -362,6 +388,10 @@ def confirm_email():
 @auth_bp.post("/login")
 @limiter.limit("5 per minute")
 @limiter.limit("20 per hour")
+@limiter.limit(
+    "20 per hour",
+    key_func=login_account_rate_limit_key,
+)
 def login():
     data = request.get_json(silent=True) or {}
 
@@ -393,11 +423,11 @@ def login():
 
         user = cursor.fetchone()
 
-    # Invalid credentials
+    # Perform equivalent Argon2 work for nonexistent accounts
+    # and Google-only accounts to reduce timing-based enumeration.
     if not user or not user["password_hash"]:
-        return jsonify({
-            "error": "Invalid email or password"
-        }), 401
+        verify_password(password, DUMMY_PASSWORD_HASH)
+        return jsonify({"error": "Invalid email or password"}), 401
 
     # Verify password
     if not verify_password(
@@ -411,15 +441,31 @@ def login():
     # Don't allow unverified email/password accounts into the app
     if not user["email_verified"]:
         return jsonify({
-            "error": (
-                "Please verify your email before logging in."
-            ),
-            "email_verified": False,
-        }), 403
+            "error": "Invalid email or password"
+        }), 401
+
+    # Upgrade outdated password hashes after successful verification.
+    if password_needs_rehash(user["password_hash"]):
+        upgraded_hash = hash_password(password)
+
+        with db_cursor() as cursor:
+            cursor.execute(
+                """
+                UPDATE users
+                SET password_hash = %s
+                WHERE id = %s AND password_hash = %s
+                """,
+                (
+                    upgraded_hash,
+                    user["id"],
+                    user["password_hash"],
+                ),
+            )
 
     # Successful login
     session.clear()
     session["user_id"] = user["id"]
+    session.permanent = True
 
     return jsonify({
         "message": "Logged in",
@@ -499,7 +545,7 @@ def me():
 @auth_bp.get("/google")
 def google_login():
     redirect_uri = (
-        "http://localhost:5000/auth/google/callback"
+        f"{current_app.config['AUTH_BASE_URL']}/auth/google/callback"
     )
 
     return oauth.google.authorize_redirect(
@@ -514,26 +560,54 @@ def google_login():
 @auth_bp.get("/google/callback")
 def google_callback():
     token = oauth.google.authorize_access_token()
+    userinfo = token.get("userinfo")
 
-    userinfo = token["userinfo"]
-
-    google_sub = userinfo["sub"]
-    email = userinfo.get("email")
-
-    if not email:
+    if not userinfo or not hasattr(userinfo, "get"):
         return jsonify({
-            "error": (
-                "Google account did not provide "
-                "an email address"
-            )
+            "error": "Google did not return valid account information."
         }), 400
 
+    google_sub = userinfo.get("sub")
+    email = userinfo.get("email")
+    email_verified = userinfo.get("email_verified")
+
+    if not isinstance(google_sub, str) or not google_sub.strip():
+        return jsonify({
+            "error": "Google did not provide a valid account identifier."
+        }), 400
+
+    # Never create or authenticate an account using an
+    # unverified Google email address.
+    if email_verified is not True:
+        return jsonify({
+            "error": "Your Google email address must be verified."
+        }), 403
+
+    if not isinstance(email, str) or not email.strip():
+        return jsonify({
+            "error": "Google account did not provide a valid email address."
+        }), 400
+
+    google_sub = google_sub.strip()
     email = email.strip().lower()
+
+    # Serialize callbacks for the same Google identity.
+    identity_lock_key = int.from_bytes(
+        hashlib.sha256(
+            f"ascnd:google-identity:{google_sub}".encode("utf-8")
+        ).digest()[:8],
+        byteorder="big",
+        signed=True,
+    )
 
     with db_cursor() as cursor:
 
-        # Check whether this Google identity
-        # is already connected to an ASCND account.
+        cursor.execute(
+            "SELECT pg_advisory_xact_lock(%s)",
+            (identity_lock_key,),
+        )
+
+        # Recheck after acquiring the identity lock.
         cursor.execute(
             """
             SELECT user_id
@@ -541,10 +615,7 @@ def google_callback():
             WHERE provider = %s
               AND provider_user_id = %s
             """,
-            (
-                "google",
-                google_sub,
-            ),
+            ("google", google_sub),
         )
 
         identity = cursor.fetchone()
@@ -553,73 +624,106 @@ def google_callback():
             user_id = identity["user_id"]
 
         else:
-
-            # Do NOT automatically link Google to an
-            # existing password account based only on email.
-            cursor.execute(
-                """
-                SELECT id
-                FROM users
-                WHERE LOWER(email) = %s
-                """,
-                (email,),
+            # Also serialize different Google accounts attempting
+            # to register with the same email address.
+            email_lock_key = int.from_bytes(
+                hashlib.sha256(
+                    f"ascnd:google-email:{email}".encode("utf-8")
+                ).digest()[:8],
+                byteorder="big",
+                signed=True,
             )
 
-            existing_user = cursor.fetchone()
+            cursor.execute(
+                "SELECT pg_advisory_xact_lock(%s)",
+                (email_lock_key,),
+            )
 
-            if existing_user:
-                return jsonify({
-                    "error": (
-                        "An account with this email already exists. "
-                        "Log in with your password first, then link Google."
+            # Check identity again while both locks are held.
+            cursor.execute(
+                """
+                SELECT user_id
+                FROM auth_identities
+                WHERE provider = %s
+                  AND provider_user_id = %s
+                """,
+                ("google", google_sub),
+            )
+
+            identity = cursor.fetchone()
+
+            if identity:
+                user_id = identity["user_id"]
+
+            else:
+                # Never automatically link Google to an existing
+                # password account based only on matching email.
+                cursor.execute(
+                    """
+                    SELECT id
+                    FROM users
+                    WHERE LOWER(email) = %s
+                    """,
+                    (email,),
+                )
+
+                existing_user = cursor.fetchone()
+
+                if existing_user:
+                    return jsonify({
+                        "error": (
+                            "An account with this email already exists. "
+                            "Log in with your password first, then link Google."
+                        )
+                    }), 409
+
+                # Generate a stable, collision-resistant username.
+                # The Google subject is unique and does not expose
+                # the user's email address in the username suffix.
+                local_part = email.split("@", 1)[0].lower()
+                username_base = (
+                    re.sub(r"[^a-z0-9]", "", local_part)[:34]
+                    or "user"
+                )
+                username_suffix = hashlib.sha256(
+                    google_sub.encode("utf-8")
+                ).hexdigest()[:16]
+
+                username = f"{username_base}{username_suffix}"
+
+                cursor.execute(
+                    """
+                    INSERT INTO users (
+                        username,
+                        email,
+                        password_hash,
+                        email_verified
                     )
-                }), 409
-
-            username = email.split("@", 1)[0][:50]
-
-            # Google-authenticated account.
-            # No password is stored.
-            # Google identity is considered verified.
-            cursor.execute(
-                """
-                INSERT INTO users (
-                    username,
-                    email,
-                    password_hash,
-                    email_verified
+                    VALUES (%s, %s, NULL, TRUE)
+                    RETURNING id
+                    """,
+                    (username, email),
                 )
-                VALUES (%s, %s, NULL, TRUE)
-                RETURNING id
-                """,
-                (
-                    username,
-                    email,
-                ),
-            )
 
-            user = cursor.fetchone()
-            user_id = user["id"]
+                user = cursor.fetchone()
+                user_id = user["id"]
 
-            # Store Google's stable subject identifier
-            cursor.execute(
-                """
-                INSERT INTO auth_identities (
-                    user_id,
-                    provider,
-                    provider_user_id
+                cursor.execute(
+                    """
+                    INSERT INTO auth_identities (
+                        user_id,
+                        provider,
+                        provider_user_id
+                    )
+                    VALUES (%s, %s, %s)
+                    """,
+                    (user_id, "google", google_sub),
                 )
-                VALUES (%s, %s, %s)
-                """,
-                (
-                    user_id,
-                    "google",
-                    google_sub,
-                ),
-            )
 
     # Authenticate Google user
     session.clear()
     session["user_id"] = user_id
+    session.permanent = True
 
     # We'll change this to the actual onboarding
     # route once that frontend route exists.
@@ -645,6 +749,7 @@ def resend_verification():
             SELECT id, email_verified
             FROM users
             WHERE LOWER(email) = %s
+            FOR UPDATE
             """,
             (email,),
         )
@@ -667,6 +772,34 @@ def resend_verification():
                     "a verification email has been sent."
                 )
             })
+
+        # Enforce a per-account resend cooldown.
+        cursor.execute(
+            """
+            SELECT created_at
+            FROM email_verification_tokens
+            WHERE user_id = %s
+            ORDER BY created_at DESC
+            LIMIT 1
+            """,
+            (user["id"],),
+        )
+
+        latest_token = cursor.fetchone()
+
+        if latest_token:
+            elapsed = (
+                datetime.now(timezone.utc)
+                - latest_token["created_at"]
+            )
+
+            if elapsed < timedelta(seconds=60):
+                return jsonify({
+                    "message": (
+                        "If an account exists with this email, "
+                        "a verification email has been sent."
+                    )
+                })
 
         # Invalidate previous verification tokens.
         cursor.execute(
@@ -698,11 +831,19 @@ def resend_verification():
             (user["id"], token_hash, expires_at),
         )
 
-    send_verification_email(
-        email=email,
-        token=token,
-    )
+    try:
+        send_verification_email(
+            email=email,
+            token=token,
+        )
+    except Exception:
+        current_app.logger.exception(
+            "Verification email resend delivery failed."
+        )
 
     return jsonify({
-        "message": "Verification email sent."
+        "message": (
+            "If an account exists with this email, "
+            "a verification email has been sent."
+        )
     })

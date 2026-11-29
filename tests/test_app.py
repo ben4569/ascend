@@ -1,7 +1,8 @@
 import os
 
 
-os.environ["SECRET_KEY"] = "test-secret-key"
+os.environ["APP_ENV"] = "testing"
+os.environ["SECRET_KEY"] = "test-only-secret-key-for-ascend-tests-2026"
 
 os.environ["DATABASE_URL"] = (
     "postgresql://postgres:password@localhost:5432/ascend"

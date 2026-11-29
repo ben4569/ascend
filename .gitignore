@@ -21,3 +21,12 @@ VENV.md
 . replit
 ai-agent/
 pasword
+
+# Local backups
+backups/
+security-backup-*/
+*.backup
+*.before-*
+*.bak.*
+*.backup
+*.resend-backup

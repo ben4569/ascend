@@ -64,17 +64,13 @@ export default function Signup(): JSX.Element {
   })();
 
   /*
-   * ---------------------------------------------------------
-   * Password validation
-   *
-   * Requirements:
-   * - 8+ characters
-   * - uppercase
-   * - number
-   * - special character
-   * - no spaces
-   * ---------------------------------------------------------
+   * Password requirements:
+   * - 15 to 128 Unicode characters
+   * - Spaces and passphrases allowed
+   * - No forced character combinations
    */
+
+  const passwordLength = Array.from(password).length;
 
   const passwordMessage = (() => {
     if (password.length === 0) {
@@ -85,41 +81,17 @@ export default function Signup(): JSX.Element {
       };
     }
 
-    if (password.length < 8) {
+    if (passwordLength < 15) {
       return {
-        text: "Password must be at least 8 characters",
+        text: "Use at least 15 characters",
         valid: false,
         neutral: false,
       };
     }
 
-    if (/\s/.test(password)) {
+    if (passwordLength > 128) {
       return {
-        text: "Spaces aren't allowed",
-        valid: false,
-        neutral: false,
-      };
-    }
-
-    if (!/[A-Z]/.test(password)) {
-      return {
-        text: "Add an uppercase letter",
-        valid: false,
-        neutral: false,
-      };
-    }
-
-    if (!/\d/.test(password)) {
-      return {
-        text: "Add a number",
-        valid: false,
-        neutral: false,
-      };
-    }
-
-    if (!/[!@#$%^&*(),.?":{}|<>\_\-\\[\]/;'`~+=]/.test(password)) {
-      return {
-        text: "Add a special character",
+        text: "Maximum 128 characters",
         valid: false,
         neutral: false,
       };

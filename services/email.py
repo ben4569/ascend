@@ -1,14 +1,11 @@
 import os
 import smtplib
-from pathlib import Path
 from email.message import EmailMessage
 from urllib.parse import quote
 from html import escape
 
-from dotenv import load_dotenv
 
-BASE_DIR = Path(__file__).resolve().parent.parent
-load_dotenv(BASE_DIR / ".env")
+from config import Config
 
 SMTP_HOST = os.getenv("SMTP_HOST", "smtp.gmail.com")
 SMTP_PORT = int(os.getenv("SMTP_PORT", "587"))
@@ -19,9 +16,7 @@ SMTP_USE_SSL = os.getenv("SMTP_USE_SSL", "false").lower() in {
 }
 
 EMAIL_FROM = os.getenv("EMAIL_FROM") or SMTP_USERNAME
-APP_BASE_URL = os.getenv(
-    "APP_BASE_URL", "http://localhost:5173"
-).rstrip("/")
+APP_BASE_URL = Config.APP_BASE_URL
 
 
 def send_verification_email(email: str, token: str) -> None:
