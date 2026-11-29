@@ -159,11 +159,25 @@ export default function Signup(): JSX.Element {
     setFormError("");
 
     try {
+      const csrfResponse = await fetch("/auth/csrf", {
+        method: "GET",
+        credentials: "same-origin",
+        cache: "no-store",
+      });
+
+      if (!csrfResponse.ok) {
+        throw new Error("Unable to initialize secure signup.");
+      }
+
+      const csrfData: { csrf_token: string } =
+        await csrfResponse.json();
+
       const response = await fetch("/auth/signup", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
           Accept: "application/json",
+          "X-CSRFToken": csrfData.csrf_token,
         },
         credentials: "same-origin",
         body: JSON.stringify({

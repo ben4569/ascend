@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 
 from flask import (
     Blueprint,
+    current_app,
     jsonify,
     redirect,
     request,
@@ -12,9 +13,11 @@ from flask import (
 )
 
 from authlib.integrations.flask_client import OAuth
+from flask_wtf.csrf import generate_csrf
 
 from database.db import db_cursor
-from services.email import send_verification_email
+from extensions import limiter
+from services.email import APP_BASE_URL, send_verification_email
 from utils.passwords import hash_password, verify_password
 from utils.tokens import generate_verification_token
 
@@ -35,6 +38,16 @@ oauth.register(
     },
 )
 
+
+
+
+@auth_bp.get("/csrf")
+def get_csrf_token():
+    response = jsonify({
+        "csrf_token": generate_csrf()
+    })
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 EMAIL_PATTERN = re.compile(
     r"^[^\s@]+@[^\s@]+\.[^\s@]+$"
@@ -68,6 +81,11 @@ def validate_password(password: str) -> str | None:
 # ============================================================
 
 @auth_bp.post("/signup")
+@limiter.limit(
+    lambda: "3 per hour"
+    if current_app.config.get("IS_PRODUCTION", False)
+    else "20 per hour"
+)
 def signup():
     data = request.get_json(silent=True) or {}
 
@@ -181,8 +199,11 @@ def signup():
             token=token,
         )
 
-        # Do NOT authenticate the user yet.
+        # Keep a temporary reference to this account in the
+        # browser that initiated signup. This is NOT authentication.
         session.clear()
+        session["pending_verification_user_id"] = user["id"]
+        session.permanent = True
 
         return jsonify({
             "message": (
@@ -200,96 +221,147 @@ def signup():
         raise
 
 
+@auth_bp.get("/verification-status")
+@limiter.limit("30 per minute")
+def verification_status():
+    """
+    Check verification status only for the account associated
+    with this browser's pending signup session.
+    """
+    pending_user_id = session.get("pending_verification_user_id")
+
+    if not pending_user_id:
+        return jsonify({
+            "pending": False,
+            "verified": False,
+        })
+
+    with db_cursor() as cursor:
+        cursor.execute(
+            """
+            SELECT email_verified
+            FROM users
+            WHERE id = %s
+            """,
+            (pending_user_id,),
+        )
+        user = cursor.fetchone()
+
+    if not user:
+        session.pop("pending_verification_user_id", None)
+        return jsonify({
+            "pending": False,
+            "verified": False,
+        })
+
+    return jsonify({
+        "pending": True,
+        "verified": bool(user["email_verified"]),
+    })
+
+
 # ============================================================
 # EMAIL VERIFICATION
 # ============================================================
 
 @auth_bp.get("/verify-email")
+@limiter.limit("20 per minute")
 def verify_email():
+    """
+    GET must never modify account state.
+    It only forwards the token to the frontend confirmation page.
+    """
+    from urllib.parse import urlencode
+
     token = request.args.get("token", "").strip()
+    status = "invalid" if not token else None
 
-    if not token:
-        return redirect(
-            "http://localhost:5174/verify-email?status=invalid"
-        )
+    query = {"token": token} if token else {"status": status}
+    frontend_url = f"{APP_BASE_URL.rstrip('/')}/verify-email?{urlencode(query)}"
 
-    # Hash token received from email
-    token_hash = hashlib.sha256(
-        token.encode("utf-8")
-    ).hexdigest()
+    response = redirect(frontend_url)
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@auth_bp.post("/verify-email")
+@limiter.limit("10 per minute")
+def confirm_email():
+    data = request.get_json(silent=True) or {}
+    token = data.get("token", "")
+
+    if not isinstance(token, str) or not token or len(token) > 200:
+        return jsonify({"error": "invalid_or_expired"}), 400
+
+    token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
 
     with db_cursor() as cursor:
-
-        cursor.execute(
-            """
-            SELECT
-                id,
-                user_id,
-                expires_at,
-                used_at
-            FROM email_verification_tokens
-            WHERE token_hash = %s
-            """,
-            (token_hash,),
-        )
-
-        verification = cursor.fetchone()
-
-        # Token doesn't exist
-        if not verification:
-            return redirect(
-                "http://localhost:5174/verify-email?status=invalid"
-            )
-
-        # Token was already used
-        if verification["used_at"] is not None:
-            return redirect(
-                "http://localhost:5174/verify-email?status=used"
-            )
-
-        # Token expired
-        if verification["expires_at"] <= datetime.now(timezone.utc):
-            return redirect(
-                "http://localhost:5174/verify-email?status=expired"
-            )
-
-        # Verify user's email
-        cursor.execute(
-            """
-            UPDATE users
-            SET
-                email_verified = TRUE,
-                updated_at = NOW()
-            WHERE id = %s
-            """,
-            (verification["user_id"],),
-        )
-
-        # Mark token as consumed
+        # Atomically consume the token. Only one request can succeed.
         cursor.execute(
             """
             UPDATE email_verification_tokens
             SET used_at = NOW()
-            WHERE id = %s
+            WHERE token_hash = %s
+              AND used_at IS NULL
+              AND expires_at > NOW()
+            RETURNING user_id
             """,
-            (verification["id"],),
+            (token_hash,),
+        )
+        verification = cursor.fetchone()
+
+        if not verification:
+            cursor.execute(
+                """
+                SELECT used_at, expires_at
+                FROM email_verification_tokens
+                WHERE token_hash = %s
+                """,
+                (token_hash,),
+            )
+            existing = cursor.fetchone()
+
+            if not existing:
+                result = "invalid"
+            elif existing["used_at"] is not None:
+                result = "used"
+            else:
+                result = "expired"
+
+            return jsonify({"error": result}), 400
+
+        # Update the account in the same transaction.
+        cursor.execute(
+            """
+            UPDATE users
+            SET email_verified = TRUE,
+                updated_at = NOW()
+            WHERE id = %s
+            RETURNING id
+            """,
+            (verification["user_id"],),
         )
 
-        user_id = verification["user_id"]
+        user = cursor.fetchone()
+        if not user:
+            # Raising causes db_cursor() to roll back token consumption.
+            raise RuntimeError("Verification token references a missing user")
 
-    # User is now authenticated
-    session.clear()
-    session["user_id"] = user_id
+    # Deliberately do not create an authenticated session here.
+    return jsonify({
+        "message": "Email verified successfully.",
+        "status": "success",
+    }), 200
 
-    return redirect(
-        "http://localhost:5174/verify-email?status=success"
-    )
 
 # ============================================================
 # EMAIL / PASSWORD LOGIN
 # ============================================================
 
 @auth_bp.post("/login")
+@limiter.limit("5 per minute")
+@limiter.limit("20 per hour")
 def login():
     data = request.get_json(silent=True) or {}
 
@@ -552,10 +624,11 @@ def google_callback():
     # We'll change this to the actual onboarding
     # route once that frontend route exists.
     return redirect(
-        "http://localhost:5174/onboarding"
+        f"{APP_BASE_URL.rstrip('/')}/onboarding"
     )
 
 @auth_bp.post("/resend-verification")
+@limiter.limit("3 per hour")
 def resend_verification():
     data = request.get_json(silent=True) or {}
 
@@ -633,63 +706,3 @@ def resend_verification():
     return jsonify({
         "message": "Verification email sent."
     })
-
-    token_hash = hashlib.sha256(
-        token.encode("utf-8")
-    ).hexdigest()
-
-    with db_cursor() as cursor:
-        cursor.execute(
-            """
-            SELECT id, user_id, expires_at, used_at
-            FROM email_verification_tokens
-            WHERE token_hash = %s
-            """,
-            (token_hash,),
-        )
-
-        verification = cursor.fetchone()
-
-        if not verification:
-            return redirect(
-                "http://localhost:5174/verify-email?status=invalid"
-            )
-
-        if verification["used_at"] is not None:
-            return redirect(
-                "http://localhost:5174/verify-email?status=used"
-            )
-
-        if verification["expires_at"] <= datetime.now(timezone.utc):
-            return redirect(
-                "http://localhost:5174/verify-email?status=expired"
-            )
-
-        cursor.execute(
-            """
-            UPDATE users
-            SET
-                email_verified = TRUE,
-                updated_at = NOW()
-            WHERE id = %s
-            """,
-            (verification["user_id"],),
-        )
-
-        cursor.execute(
-            """
-            UPDATE email_verification_tokens
-            SET used_at = NOW()
-            WHERE id = %s
-            """,
-            (verification["id"],),
-        )
-
-        user_id = verification["user_id"]
-
-    session.clear()
-    session["user_id"] = user_id
-
-    return redirect(
-        "http://localhost:5174/onboarding"
-    )
